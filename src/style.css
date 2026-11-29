@@ -123,3 +123,8 @@ label { font-size: 13px; display: inline-flex; align-items: center; gap: 4px; }
   background: #eee; color: #555; margin-left: 6px;
 }
 .badge.lock { background: #fde9e9; color: var(--danger); }
+.cell.draft-add { outline: 3px solid var(--accent); outline-offset: -3px; }
+.cell.draft-remove { outline: 3px dashed var(--muted); outline-offset: -3px; }
+.cell.draft-add .tag { color: #fff; text-shadow: 0 0 3px rgba(0, 0, 0, 0.7); }
+.cell.draft-remove .tag { color: var(--muted); }
+.hint.draft { background: #eef4ff; border: 1px solid #c9d9f5; border-radius: 6px; padding: 6px 8px; color: #333; }

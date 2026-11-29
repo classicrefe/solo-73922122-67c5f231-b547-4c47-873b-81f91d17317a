@@ -14,7 +14,7 @@ import {
   type ColorId,
   type State,
 } from './model';
-import { buildSample } from './sample';
+import { buildOverlapConflictSample, buildOverlapSample, buildSample } from './sample';
 
 interface Ui {
   paintColor: ColorId | null; // 色稿画笔，null = 留白
@@ -119,6 +119,26 @@ function toolbarPanel(d: ReturnType<typeof derive>): HTMLElement {
     render();
   });
   bar.append(sampleBtn);
+
+  const overlapBtn = el('button', '', '载入交叠样稿（8×8、8版）');
+  overlapBtn.disabled = state.locked;
+  overlapBtn.addEventListener('click', () => {
+    state = buildOverlapSample();
+    ui = freshUi();
+    ui.message = '交叠样稿已载入：8×8 色稿、8 块大幅交叠色版，核对后点「开印」。';
+    render();
+  });
+  bar.append(overlapBtn);
+
+  const conflictBtn = el('button', '', '载入交叠冲突样稿（8×8、8版）');
+  conflictBtn.disabled = state.locked;
+  conflictBtn.addEventListener('click', () => {
+    state = buildOverlapConflictSample();
+    ui = freshUi();
+    ui.message = '交叠冲突样稿已载入：8 块版都覆盖全幅，任何顺序都印不成八色色稿。';
+    render();
+  });
+  bar.append(conflictBtn);
 
   const lockBtn = el('button', 'primary', '开印（固定色稿与色版）');
   lockBtn.disabled = state.locked || state.plates.length === 0;
@@ -247,7 +267,7 @@ function printPanel(d: ReturnType<typeof derive>): HTMLElement {
   const editorPlate = state.plates.find((pl) => pl.id === ui.editorPlateId) ?? null;
 
   if (correcting && ui.correctingIndex !== null) {
-    p.append(el('div', 'hint', `更正第${ui.correctingIndex + 1}次实印（版${correcting.plateId}）的落墨格：`));
+    p.append(el('div', 'hint draft', `更正草稿：第${ui.correctingIndex + 1}次实印（版${correcting.plateId}）的落墨格。未保存前纸面与补印顺序保持不变，点「保存更正」后重算。`));
   } else {
     const row = el('div', 'bar');
     const sel = el('select');
@@ -267,8 +287,26 @@ function printPanel(d: ReturnType<typeof derive>): HTMLElement {
   }
 
   if (editorPlate) {
+    const committed = new Set(correcting ? correcting.cells : []);
     p.append(buildGrid(state.rows, state.cols, {
       colorOf: (r, c) => (ui.editorCells.has(keyOf(r, c)) ? editorPlate.color : null),
+      classOf: correcting
+        ? (r, c) => {
+            const k = keyOf(r, c);
+            const inDraft = ui.editorCells.has(k);
+            if (inDraft && !committed.has(k)) return 'draft-add';
+            if (!inDraft && committed.has(k)) return 'draft-remove';
+            return '';
+          }
+        : undefined,
+      tagOf: correcting
+        ? (r, c) => {
+            const k = keyOf(r, c);
+            if (ui.editorCells.has(k) && !committed.has(k)) return '+';
+            if (!ui.editorCells.has(k) && committed.has(k)) return '−';
+            return '';
+          }
+        : undefined,
       onClick: (r, c) => {
         const k = keyOf(r, c);
         if (ui.editorCells.has(k)) ui.editorCells.delete(k); else ui.editorCells.add(k);
@@ -278,6 +316,11 @@ function printPanel(d: ReturnType<typeof derive>): HTMLElement {
     const row = el('div', 'bar');
     row.style.marginTop = '8px';
     if (correcting && ui.correctingIndex !== null) {
+      const added = [...ui.editorCells].filter((k) => !committed.has(k)).length;
+      const removed = [...committed].filter((k) => !ui.editorCells.has(k)).length;
+      if (added > 0 || removed > 0) {
+        p.append(el('div', 'hint draft', `草稿改动：新增 ${added} 格、移除 ${removed} 格（仅编辑区可见，保存前不改纸面、不重算补印）。`));
+      }
       const save = el('button', 'primary', '保存更正');
       save.addEventListener('click', () => {
         state.prints[ui.correctingIndex!].cells = sortCells(ui.editorCells);

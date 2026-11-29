@@ -139,3 +139,84 @@ describe('网页试走', () => {
     expect(panel('③ 实印登记').textContent).toContain('色版已全部印过');
   });
 });
+
+describe('8×8、8 版交叠与更正草稿', () => {
+  it('不点击格子的换画笔/点开色版不会卡住（开印前跳过推演）', async () => {
+    await boot();
+    btn(document, '载入交叠样稿').click();
+    const target = panel('① 目标色稿');
+    btn(target, '留白').click();
+    expect(panel('⑤ 补印顺序').textContent).toContain('开印后自动推演');
+    const plates = panel('② 色版');
+    [...plates.querySelectorAll<HTMLButtonElement>('.plateitem button')]
+      .filter((b) => b.textContent === '落墨格')[3]
+      .click();
+    expect(panel('② 色版').textContent).toContain('点击格子填/消版4');
+  });
+
+  it('开印后交叠样稿按顺序给出最短补印结论', async () => {
+    await boot();
+    btn(document, '载入交叠样稿').click();
+    btn(document, '开印').click();
+    const print = () => panel('③ 实印登记');
+    for (const id of ['1', '2', '3', '4']) {
+      const sel = print().querySelector('select')!;
+      sel.value = id;
+      sel.dispatchEvent(new Event('change'));
+      btn(print(), '登记实印').click();
+    }
+    expect(panel('⑤ 补印顺序').textContent).toContain('最短补印顺序：版5 → 版6 → 版7 → 版8');
+  });
+
+  it('叠印顺序冲突时给出无解原因', async () => {
+    await boot();
+    btn(document, '载入交叠冲突样稿').click();
+    btn(document, '开印').click();
+    expect(panel('⑤ 补印顺序').textContent).toContain('补印顺序已撤下');
+    expect(panel('⑤ 补印顺序').textContent).toContain('无解');
+  });
+
+  it('更正草稿保存前只显示在编辑区，纸面与补印顺序保持原样', async () => {
+    await boot();
+    btn(document, '载入交叠样稿').click();
+    btn(document, '开印').click();
+    const print = () => panel('③ 实印登记');
+    for (const id of ['1', '2', '3', '4']) {
+      const sel = print().querySelector('select')!;
+      sel.value = id;
+      sel.dispatchEvent(new Event('change'));
+      btn(print(), '登记实印').click();
+    }
+    const paperBefore = panel('④ 纸面与签样').textContent;
+    const planBefore = panel('⑤ 补印顺序').textContent;
+    const editBtns = [...print().querySelectorAll<HTMLButtonElement>('button')].filter((b) =>
+      b.textContent?.includes('更正落墨格'),
+    );
+    editBtns[3].click();
+    // 在编辑区多圈一格（版4 预计格不含 1行2列）：只应出现草稿标记与提示
+    clickCell(print(), 0, 1, 8);
+    expect(print().textContent).toContain('更正草稿');
+    expect(print().textContent).toContain('仅编辑区可见');
+    expect(print().querySelector('.cell.draft-add')).not.toBeNull();
+    expect(panel('④ 纸面与签样').textContent).toBe(paperBefore);
+    expect(panel('⑤ 补印顺序').textContent).toBe(planBefore);
+    // 保存后才重算：多盖的格成为误盖
+    btn(print(), '保存更正').click();
+    expect(panel('④ 纸面与签样').querySelector('.miscover')).not.toBeNull();
+    expect(panel('⑤ 补印顺序').textContent).toContain('误盖1格');
+  });
+
+  it('每版只印一次：已印过的版不再出现在登记下拉中', async () => {
+    await boot();
+    btn(document, '载入交叠样稿').click();
+    btn(document, '开印').click();
+    const print = () => panel('③ 实印登记');
+    const sel = print().querySelector('select')!;
+    sel.value = '1';
+    sel.dispatchEvent(new Event('change'));
+    btn(print(), '登记实印').click();
+    const options = [...print().querySelectorAll('select option')].map((o) => (o as HTMLOptionElement).value);
+    expect(options).not.toContain('1');
+    expect(options).toContain('2');
+  });
+});

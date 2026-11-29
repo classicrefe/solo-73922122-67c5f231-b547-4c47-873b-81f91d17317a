@@ -7,7 +7,7 @@ import {
   solveShortest,
   type State,
 } from './model';
-import { buildSample } from './sample';
+import { buildOverlapConflictSample, buildOverlapSample, buildSample } from './sample';
 
 function printAllExpected(s: State, plateIds: number[]): void {
   for (const id of plateIds) {
@@ -210,5 +210,82 @@ describe('求解器', () => {
     s.locked = true;
     const d = derive(s);
     expect(d.plan).toEqual([1, 2]);
+  });
+});
+
+describe('8×8、8 版交叠', () => {
+  it('按预计落墨格依次实印即印成色稿', () => {
+    const s = buildOverlapSample();
+    s.locked = true;
+    printAllExpected(s, [1, 2, 3, 4, 5, 6, 7, 8]);
+    const d = derive(s);
+    expect(d.misCover).toHaveLength(0);
+    expect(d.solved).toBe(true);
+    expect(d.plan).toEqual([]);
+  });
+
+  it('开印前不推演（换画笔/改色版不必等求解）', () => {
+    const s = buildOverlapSample();
+    const d = derive(s); // locked=false
+    expect(d.plan).toBeNull();
+    expect(d.withdrawn).toBe(false);
+    expect(d.reasons).toEqual([]);
+  });
+
+  it('只剩末几版时给出最短补印顺序', () => {
+    const s = buildOverlapSample();
+    s.locked = true;
+    printAllExpected(s, [1, 2, 3, 4]);
+    expect(derive(s).plan).toEqual([5, 6, 7, 8]);
+  });
+
+  it('叠印顺序冲突无解时也给出原因（8 版全覆盖）', () => {
+    const s = buildOverlapConflictSample();
+    s.locked = true;
+    const d = derive(s);
+    expect(d.plan).toBeNull();
+    expect(d.withdrawn).toBe(true);
+    expect(d.reasons.join('')).toContain('无解');
+  });
+});
+
+describe('误盖未改变纸面颜色也标出', () => {
+  it('多盖的格颜色碰巧与色稿一致，仍撤下顺序并说明', () => {
+    const s = newState(1, 2);
+    s.target = [['red', 'red']];
+    s.plates = [{ id: 1, color: 'red', cells: [keyOf(0, 0)] }];
+    s.locked = true;
+    s.prints.push({ plateId: 1, cells: [keyOf(0, 0), keyOf(0, 1)] });
+    const d = derive(s);
+    expect(d.solved).toBe(true);
+    expect(d.misCoverCells.has(keyOf(0, 1))).toBe(true);
+    expect(d.reasons[0]).toContain('误盖');
+    expect(d.plan).toBeNull();
+  });
+});
+
+describe('每版只印一次', () => {
+  it('重复登记同一版：撤下补印顺序并说明', () => {
+    const s = buildSample();
+    s.locked = true;
+    printAllExpected(s, [1]);
+    s.prints.push({ plateId: 1, cells: [...s.plates[0].cells] });
+    const d = derive(s);
+    expect(d.withdrawn).toBe(true);
+    expect(d.plan).toBeNull();
+    expect(d.reasons.join('')).toContain('重复登记版1');
+  });
+});
+
+describe('推演耗时（8×8、8 版交叠）', () => {
+  it('无解与有解都能在 1 秒内给出结论', () => {
+    const cases = [buildOverlapSample(), buildOverlapConflictSample()];
+    for (const s of cases) {
+      s.locked = true;
+      const t0 = performance.now();
+      derive(s);
+      const elapsed = performance.now() - t0;
+      expect(elapsed).toBeLessThan(1000);
+    }
   });
 });

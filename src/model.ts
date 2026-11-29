@@ -119,10 +119,6 @@ export function gridsEqual(a: (ColorId | null)[][], b: (ColorId | null)[][]): bo
   return true;
 }
 
-function gridKey(g: (ColorId | null)[][]): string {
-  return g.map((row) => row.map((v) => v ?? '.').join('')).join('/');
-}
-
 /** 误盖：实印落墨格超出该版预计落墨格的部分（即使颜色碰巧相同也算）。 */
 export function misCoverByPrint(plates: Plate[], prints: PrintEvent[]): { printIndex: number; plateId: number; cells: CellKey[] }[] {
   const byId = new Map(plates.map((p) => [p.id, p]));
@@ -144,9 +140,15 @@ export function remainingPlates(plates: Plate[], prints: PrintEvent[]): Plate[] 
 }
 
 /**
- * 用余下色版求印成色稿的最短顺序（BFS，每版最多一次）。
+ * 用余下色版求印成色稿的最短顺序（每版最多一次）。
  * 约束：补印不得盖住签样格（含签样格的版不可用）。
  * 返回版号序列；已印成时返回空序列；无解返回 null。
+ *
+ * 做法：把每块色版的落墨格压成 64 位掩码。设最终印序为 p1…pk（p1 先印、pk 后印），
+ * 则 pj 落墨后只有「不被 p(j+1)…pk 覆盖」的格会留到成品，这些格必须恰好都是它的墨色。
+ * 从后往前做 2^m（m≤8，最多 256）子集枚举求出每块版集合是否可行及最少印次，
+ * 再按版号升序回溯出一条字典序最小的可行印序。
+ * 全程位运算，8×8、8 版全交叠且顺序冲突无解时也在毫秒级，不会再卡住页面。
  */
 export function solveShortest(
   rows: number,
@@ -157,36 +159,163 @@ export function solveShortest(
   signed: Set<CellKey>,
 ): number[] | null {
   if (gridsEqual(paper, target)) return [];
+  const n = rows * cols;
   const usable = remaining.filter((p) => p.cells.every((k) => !signed.has(k)));
   if (usable.length === 0) return null;
 
-  const applyPlate = (g: (ColorId | null)[][], p: Plate): (ColorId | null)[][] => {
-    const next = g.map((row) => [...row]);
-    for (const k of p.cells) {
-      const [r, c] = parseKey(k);
-      if (r >= 0 && r < rows && c >= 0 && c < cols) next[r][c] = p.color;
-    }
+  const bit = (i: number): bigint => 1n << BigInt(i);
+
+  const codeOf = new Map<ColorId | null, number>([[null, 0]]);
+  const code = (v: ColorId | null): number => {
+    const hit = codeOf.get(v);
+    if (hit !== undefined) return hit;
+    const next = codeOf.size;
+    codeOf.set(v, next);
     return next;
   };
-
-  const startKey = gridKey(paper);
-  const seen = new Set<string>([`0|${startKey}`]);
-  // 队列元素：mask（相对 usable 的下标）、纸面、路径（usable 下标）
-  const queue: { mask: number; grid: (ColorId | null)[][]; path: number[] }[] = [{ mask: 0, grid: paper, path: [] }];
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    for (let i = 0; i < usable.length; i++) {
-      if (cur.mask & (1 << i)) continue;
-      const nextGrid = applyPlate(cur.grid, usable[i]);
-      const mask = cur.mask | (1 << i);
-      const path = [...cur.path, i];
-      if (gridsEqual(nextGrid, target)) return path.map((i2) => usable[i2].id);
-      const sk = `${mask}|${gridKey(nextGrid)}`;
-      if (!seen.has(sk)) {
-        seen.add(sk);
-        queue.push({ mask, grid: nextGrid, path });
-      }
+  const tgt = new Uint8Array(n);
+  const start = new Uint8Array(n);
+  let mismatchMask = 0n;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const i = r * cols + c;
+      const t = target[r][c];
+      const p = paper[r][c];
+      tgt[i] = code(t);
+      start[i] = code(p);
+      if (t === null && p !== null) return null; // 留白格已着墨，墨盖不掉
+      if (t !== p) mismatchMask |= bit(i);
     }
+  }
+
+  type Cand = { id: number; color: number; cover: bigint; own: bigint };
+  const cand: Cand[] = [];
+  for (const pl of usable) {
+    const color = code(pl.color);
+    let cover = 0n;
+    let own = 0n;
+    let blankHit = false;
+    const seenCell = new Set<number>();
+    for (const k of pl.cells) {
+      const [r, c] = parseKey(k);
+      if (r < 0 || r >= rows || c < 0 || c >= cols) continue;
+      const i = r * cols + c;
+      if (seenCell.has(i)) continue;
+      seenCell.add(i);
+      if (tgt[i] === 0) {
+        blankHit = true; // 这版一落墨就会弄脏色稿留白格，永远不能用
+        break;
+      }
+      cover |= bit(i);
+      if (tgt[i] === color) own |= bit(i);
+    }
+    // 没有任何一格的色稿要这版墨色：它的墨总会被后印盖掉，整版可以不印。
+    if (blankHit || cover === 0n || own === 0n) continue;
+    cand.push({ id: pl.id, color, cover, own });
+  }
+  if (cand.length === 0) return null;
+
+  const m = cand.length;
+  const size = 1 << m;
+  // union[mask]：这些版合起来能着墨的格
+  const union: bigint[] = new Array<bigint>(size).fill(0n);
+  for (let mask = 1; mask < size; mask++) {
+    const low = mask & -mask;
+    const i = 31 - Math.clz32(low);
+    union[mask] = union[mask ^ low] | cand[i].cover;
+  }
+
+  // 从后往前：mask 为「最后印」逐步往前加入的版集合。
+  // 新加入的版 i 露出（未被后印版覆盖）的格必须全是色稿要它墨色的格。
+  const reachable = new Uint8Array(size);
+  reachable[0] = 1;
+  for (let mask = 1; mask < size; mask++) {
+    for (let i = 0; i < m; i++) {
+      if ((mask & (1 << i)) === 0) continue;
+      const rest = mask ^ (1 << i);
+      if (!reachable[rest]) continue;
+      const visible = cand[i].cover & ~union[rest];
+      if ((visible & ~cand[i].own) !== 0n) continue;
+      reachable[mask] = 1;
+      break;
+    }
+  }
+
+  // 印次最少、且所有需要改色的格都被补印版碰到（没被碰到的格只能靠原纸面，必须已对）。
+  let bestCount = Infinity;
+  for (let mask = 0; mask < size; mask++) {
+    if (!reachable[mask]) continue;
+    if ((mismatchMask & ~union[mask]) !== 0n) continue;
+    let count = 0;
+    for (let x = mask; x !== 0; x &= x - 1) count++;
+    if (count < bestCount) bestCount = count;
+  }
+  if (bestCount === Infinity) return null;
+  if (bestCount === 0) return [];
+
+  // 按版号升序回溯，取长度最短、字典序最小的可行印序。
+  // 剪枝：某格若不会再被任何未选版覆盖，它当前颜色就必须已经等于色稿色。
+  const orderIdx = cand.map((_, i) => i).sort((a, b) => cand[a].id - cand[b].id);
+  const bits: bigint[] = Array.from({ length: n }, (_, i) => bit(i));
+  // 每格会被哪些（候选）版覆盖，m≤8 可用 number 位集
+  const cellPlates = new Array<number>(n).fill(0);
+  cand.forEach((p, i) => {
+    for (let j = 0; j < n; j++) if ((p.cover & bits[j]) !== 0n) cellPlates[j] |= 1 << i;
+  });
+  const candCells = cand.map((p) => {
+    const out: number[] = [];
+    for (let j = 0; j < n; j++) if ((p.cover & bits[j]) !== 0n) out.push(j);
+    return out;
+  });
+
+  const grid = start.slice();
+  const order: number[] = [];
+  const used = new Array<boolean>(m).fill(false);
+
+  const search = (count: number, chosenMask: number): number[] | null => {
+    if (order.length === count) {
+      for (let i = 0; i < n; i++) if (grid[i] !== tgt[i]) return null;
+      return order.slice();
+    }
+    for (const i of orderIdx) {
+      if (used[i]) continue;
+      used[i] = true;
+      const p = cand[i];
+      const touched: number[] = [];
+      const before: number[] = [];
+      for (const j of candCells[i]) {
+        if (grid[j] !== p.color) {
+          touched.push(j);
+          before.push(grid[j]);
+          grid[j] = p.color;
+        }
+      }
+      order.push(i);
+
+      const nextMask = chosenMask | (1 << i);
+      let ok = true;
+      for (let j = 0; j < n; j++) {
+        if ((cellPlates[j] & ~nextMask) !== 0) continue; // 后续还有版会覆盖此格
+        if (grid[j] !== tgt[j]) {
+          ok = false;
+          break;
+        }
+      }
+      let found: number[] | null = null;
+      if (ok) found = search(count, nextMask);
+
+      order.pop();
+      for (let t = touched.length - 1; t >= 0; t--) grid[touched[t]] = before[t];
+      used[i] = false;
+      if (found) return found;
+    }
+    return null;
+  };
+
+  // 先按 DP 的最少印次尝试；万一该长度在当前纸面上不可达，再逐次加长（版数 ≤8，代价可控）。
+  for (let count = bestCount; count <= m; count++) {
+    const found = search(count, 0);
+    if (found) return found.map((i) => cand[i].id);
   }
   return null;
 }
@@ -253,7 +382,30 @@ export function derive(state: State): Derived {
       return r < 0 || r >= rows || c < 0 || c >= cols || paper[r][c] === null || paper[r][c] !== target[r][c];
     }),
   );
+  // 每版只印一次：同一版重复登记属于录入错误，撤下补印顺序并提示处理。
+  const seenPlate = new Set<number>();
+  const duplicatePrints: { printIndex: number; plateId: number }[] = [];
+  prints.forEach((ev, i) => {
+    if (seenPlate.has(ev.plateId)) duplicatePrints.push({ printIndex: i, plateId: ev.plateId });
+    else seenPlate.add(ev.plateId);
+  });
   const remaining = remainingPlates(plates, prints);
+
+  // 开印前色稿与色版仍可改，推演结果没有意义；直接跳过求解，保证换画笔/点版不卡顿。
+  if (!state.locked) {
+    return {
+      paper,
+      misCover,
+      misCoverCells,
+      signMismatch,
+      remaining,
+      solved: false,
+      plan: null,
+      withdrawn: false,
+      reasons: [],
+    };
+  }
+
   const solved = gridsEqual(paper, target);
 
   const reasons: string[] = [];
@@ -261,6 +413,9 @@ export function derive(state: State): Derived {
     reasons.push(
       `第${m.printIndex + 1}次实印（版${m.plateId}）误盖${m.cells.length}格：${m.cells.map(cellLabel).join('、')}；请更正落墨格`,
     );
+  }
+  for (const dup of duplicatePrints) {
+    reasons.push(`第${dup.printIndex + 1}次实印重复登记版${dup.plateId}（每版只印一次）；请更正或撤销这次实印`);
   }
   for (const k of signMismatch) {
     const [r, c] = parseKey(k);
@@ -270,8 +425,8 @@ export function derive(state: State): Derived {
 
   let plan: number[] | null = null;
   let withdrawn = false;
-  if (misCover.length > 0 || signMismatch.length > 0) {
-    withdrawn = true; // 有误盖或签样色不符：撤下补印顺序
+  if (misCover.length > 0 || signMismatch.length > 0 || duplicatePrints.length > 0) {
+    withdrawn = true; // 有误盖、签样色不符或重复登记：撤下补印顺序
   } else if (solved) {
     plan = [];
   } else {
